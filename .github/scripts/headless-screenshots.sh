@@ -73,20 +73,46 @@ cleanup() {
 }
 trap cleanup EXIT
 
+app_alive() {
+    [ -n "$app_pid" ] && kill -0 "$app_pid" 2>/dev/null &&
+        [ "$(awk '{print $3}' "/proc/$app_pid/stat" 2>/dev/null)" != "Z" ]
+}
+
 start_app() {
-    note "starting blink: $*"
-    "$BLINK_BIN" "$@" >>"$LOG_FILE" 2>&1 &
-    app_pid=$!
-    # Wait until the primary instance answers remote commands.
-    for _ in $(seq 1 75); do
-        if "$BLINK_BIN" --status >/dev/null 2>&1; then
-            note "blink is up: $("$BLINK_BIN" --status 2>/dev/null)"
-            return 0
+    # Polling with --status races the real instance for the single-instance
+    # bus name: if the poll registers first, the real instance fails to
+    # register ("Failed to register: ... No such interface
+    # org.gtk.Actions") and exits, while the poll exits reporting no
+    # running instance. Give the real instance a head start, and retry
+    # the whole launch if it loses that race.
+    local attempt
+    for attempt in 1 2 3 4 5; do
+        note "starting blink (attempt $attempt): $*"
+        "$BLINK_BIN" "$@" >>"$LOG_FILE" 2>&1 &
+        app_pid=$!
+        sleep 0.5
+        # Wait until the primary instance answers remote commands.
+        for _ in $(seq 1 50); do
+            if "$BLINK_BIN" --status >/dev/null 2>&1; then
+                note "blink is up: $("$BLINK_BIN" --status 2>/dev/null)"
+                return 0
+            fi
+            app_alive || break
+            sleep 0.2
+        done
+        if app_alive; then
+            note "blink is running but not answering --status; restarting"
+            stop_app
+        else
+            wait "$app_pid" 2>/dev/null || true
+            app_pid=""
+            note "blink exited during startup; retrying"
         fi
-        kill -0 "$app_pid" 2>/dev/null || break
-        sleep 0.2
+        sleep 0.5
     done
     fail "blink did not start (see blink.log)"
+    echo "[screenshots] blink.log:" >&2
+    cat "$LOG_FILE" >&2
     return 1
 }
 
@@ -95,7 +121,10 @@ wait_window() {
     local title="$1" timeout_s="$2" id=""
     local deadline=$((SECONDS + timeout_s))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        id="$(xdotool search --name "^${title}\$" 2>/dev/null | head -n 1)"
+        # --onlyvisible matters: Blink pre-creates its overlay window at
+        # startup, so a plain title search matches it while it is still
+        # unmapped and ImageMagick then fails to read it.
+        id="$(xdotool search --onlyvisible --name "^${title}\$" 2>/dev/null | head -n 1)"
         if [ -n "$id" ]; then
             echo "$id"
             return 0
@@ -114,7 +143,15 @@ capture() {
     fi
     # Let fade-in / first layout settle before grabbing pixels.
     sleep 1
-    if ! import -window "$id" "$OUT_DIR/$name" 2>>"$LOG_FILE"; then
+    local grabbed=0 try
+    for try in 1 2 3 4 5; do
+        if import -window "$id" "$OUT_DIR/$name" 2>>"$LOG_FILE"; then
+            grabbed=1
+            break
+        fi
+        sleep 0.5
+    done
+    if [ "$grabbed" -ne 1 ]; then
         fail "ImageMagick import failed for '$title' ($name)"
         return 1
     fi
